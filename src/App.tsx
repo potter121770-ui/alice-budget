@@ -12,16 +12,14 @@ const KEY = {
   stats: 'alice_stats_v1',
   budgets: 'alice_budgets_v1',
   categories: 'alice_categories_v1',
-  holdings: 'alice_holdings_v1',
-  market: 'alice_market_v1',
 };
 const BACKUP_APP_ID = 'alice-budget';
 const APP_NAME = 'Alice 記帳';
-const APP_VERSION = 'v1.2';
+const APP_VERSION = 'v2.0';
 
 // --- Type Definitions ---
 type TxTag = 'need' | 'want' | 'advance' | 'income' | 'transfer';
-type TransferDirection = 'pool_to_savings' | 'savings_to_pool' | 'to_goal' | 'goal_to_savings' | 'to_invest' | 'invest_buy';
+type TransferDirection = 'pool_to_savings' | 'savings_to_pool' | 'to_goal' | 'goal_to_savings' | 'to_invest' | 'invest_buy' | 'invest_income';
 
 interface Transaction {
   id: number;
@@ -50,21 +48,6 @@ interface Goal {
   targetDate?: string;          // YYYY-MM
 }
 
-interface Holding {
-  name: string;                 // 和試算表 price_ 後面的文字一致，例如 0050、VOO
-  quantity: number;             // 持有股數
-  cost: number;                 // 投入成本（台幣）
-  manualPrice?: number;         // 沒有試算表價格時，自己輸入的價格（台幣）
-  costUsd?: number;             // 起始成本用美金輸入時的金額；有值代表這檔用美金模式
-  costFx?: number;              // 換算起始成本用的匯率（台幣／美元）
-}
-
-interface MarketData {
-  prices: { [key: string]: number };
-  fx?: { [key: string]: number };   // 試算表的 fx_ 列，例如 fx_USDTWD
-  fetchedAt: string;
-}
-
 interface Budgets { [key: string]: number; }
 
 interface StatsData {
@@ -90,7 +73,8 @@ interface MonthlyData {
   goalFromPool: number;
   goalFromSavings: number;
   goalToSavings: number;
-  toInvest: number;             // 自己的錢轉去投資帳戶
+  toInvest: number;             // 從現金存款拿去投資
+  investIncome: number;         // 從本月收入拿去投資（存起來，不算花掉）
   investFunding: number;        // 投資資金入帳（不算收入）
   investBuy: number;            // 用投資帳戶的錢買股票
   adjustSavings: number;
@@ -110,7 +94,7 @@ interface MonthStats extends MonthlyData {
   carryToNext: number;          // 本月結餘中，會變成下個月可花的部分
   savingsAddon: number;         // 本月結餘中，存進現金存款的部分
   advanceOutstanding: number;
-  investCash: number;           // 投資帳戶現金（不能花）
+  investCash: number;           // 累積投入的投資金額（自己 + 家人）
 }
 
 // --- 色彩配置 ---
@@ -125,11 +109,6 @@ const INITIAL_STATS_DATA: StatsData = { savings: 0, initialPool: 0, investCash: 
 
 const DEFAULT_EXPENSE_CATEGORIES = ['房租', '飲食', '交通', '日用品', '周邊', '娛樂', '服飾', '醫療', '送禮', '代墊'];
 
-const DEFAULT_HOLDINGS: Holding[] = [
-  { name: '0050', quantity: 0, cost: 0 },
-  { name: 'VOO', quantity: 0, cost: 0 },
-];
-
 const COLORS = ['#D27D8E', '#8B5E3C', '#588157', '#E9C46A', '#F4A261', '#E76F51', '#2A9D8F', '#264653', '#AAB3AB', '#B5838D'];
 
 // --- Helper Functions ---
@@ -137,27 +116,7 @@ const formatDateToLocal = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()
 const getLocalDayString = () => formatDateToLocal(new Date());
 const getLocalMonthString = () => getLocalDayString().substring(0, 7);
 const formatMoney = (amount: number) => amount.toLocaleString(undefined, { maximumFractionDigits: 0 });
-const signedMoney = (v: number) => `${v >= 0 ? '+' : '−'}$${formatMoney(Math.abs(v))}`;
 const tagLabel = (tag: TxTag) => tag === 'need' ? '需要' : tag === 'want' ? '想要' : tag === 'advance' ? '代墊' : '';
-
-const EMPTY_MARKET: MarketData = { prices: {}, fx: {}, fetchedAt: '' };
-
-// 讀取試算表 Export 的兩欄 CSV，只取 price_ 開頭的資料
-const parseMarketCsv = (text: string): MarketData => {
-  const data: MarketData = { prices: {}, fx: {}, fetchedAt: new Date().toISOString() };
-  text.split(/\r?\n/).forEach(line => {
-    const m = line.match(/^\s*"?([^",]+)"?\s*,\s*(.*)$/);
-    if (!m) return;
-    const key = m[1].trim();
-    if (!key.startsWith('price_') && !key.startsWith('fx_')) return;
-    let raw = m[2].trim().replace(/^"|"$/g, '').trim().replace(/,/g, '');
-    const value = Number(raw);
-    if (raw === '' || !isFinite(value)) return;
-    if (key.startsWith('fx_')) data.fx![key.slice(3)] = value;
-    else data.prices[key.slice(6)] = value;
-  });
-  return data;
-};
 
 // --- UI Components（放在元件外面，避免重繪時輸入框失去焦點）---
 const CardContainer = ({ children, className = '' }: { children: React.ReactNode, className?: string }) => (
@@ -215,18 +174,12 @@ export default function App() {
   const [transactions, setTransactions] = useState<Transaction[]>(() => loadJson(KEY.tx, [] as Transaction[]));
   const [initialStats, setInitialStats] = useState<StatsData>(() => ({ ...INITIAL_STATS_DATA, ...loadJson(KEY.stats, {}) }));
   const [budgets, setBudgets] = useState<Budgets>(() => loadJson(KEY.budgets, {} as Budgets));
-  const [holdings, setHoldings] = useState<Holding[]>(() => loadJson(KEY.holdings, DEFAULT_HOLDINGS));
-  const [market, setMarket] = useState<MarketData>(() => ({ ...EMPTY_MARKET, ...loadJson(KEY.market, {}) }));
-  const [marketStatus, setMarketStatus] = useState<'idle' | 'loading' | 'error'>('idle');
-  const [marketError, setMarketError] = useState('');
   const [storageUsage, setStorageUsage] = useState(0);
 
   useEffect(() => { localStorage.setItem(KEY.tx, JSON.stringify(transactions)); }, [transactions]);
   useEffect(() => { localStorage.setItem(KEY.stats, JSON.stringify(initialStats)); }, [initialStats]);
   useEffect(() => { localStorage.setItem(KEY.budgets, JSON.stringify(budgets)); }, [budgets]);
   useEffect(() => { localStorage.setItem(KEY.categories, JSON.stringify(expenseCategories)); }, [expenseCategories]);
-  useEffect(() => { localStorage.setItem(KEY.holdings, JSON.stringify(holdings)); }, [holdings]);
-  useEffect(() => { localStorage.setItem(KEY.market, JSON.stringify(market)); }, [market]);
 
   useEffect(() => {
     let total = 0;
@@ -234,25 +187,7 @@ export default function App() {
       if (localStorage.hasOwnProperty(key)) total += (localStorage[key].length + key.length) * 2;
     }
     setStorageUsage(total);
-  }, [transactions, budgets, initialStats, expenseCategories, holdings, market]);
-
-  const refreshMarket = async () => {
-    const url = (initialStats.priceCsvUrl || '').trim();
-    if (!url) { setMarketStatus('error'); setMarketError('請先到設定貼上試算表的 CSV 網址'); return; }
-    setMarketStatus('loading');
-    setMarketError('');
-    try {
-      const res = await fetch(url, { cache: 'no-store' });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const parsed = parseMarketCsv(await res.text());
-      if (Object.keys(parsed.prices).length === 0) throw new Error('CSV 裡找不到任何 price_ 開頭的資料');
-      setMarket(parsed);
-      setMarketStatus('idle');
-    } catch (e: any) {
-      setMarketStatus('error');
-      setMarketError(`更新失敗：${e?.message || '未知錯誤'}`);
-    }
-  };
+  }, [transactions, budgets, initialStats, expenseCategories]);
 
   const [deleteModal, setDeleteModal] = useState<{ show: boolean; id: number | null }>({ show: false, id: null });
   const [resetModal, setResetModal] = useState(false);
@@ -262,8 +197,6 @@ export default function App() {
   const [isCalculatorOpen, setIsCalculatorOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [newCategoryInput, setNewCategoryInput] = useState('');
-  const [newHoldingName, setNewHoldingName] = useState('');
-  const [numDrafts, setNumDrafts] = useState<{ [key: string]: string }>({});
   const [settingsPage, setSettingsPage] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [newGoalName, setNewGoalName] = useState('');
@@ -300,8 +233,6 @@ export default function App() {
     goal: '',
     isReimbursement: false,
     isInvestFunding: false,
-    holding: '',
-    quantity: '',
     transferDirection: 'pool_to_savings' as TransferDirection,
   });
   const [formData, setFormData] = useState(emptyForm);
@@ -319,7 +250,7 @@ export default function App() {
   const handleExportBackup = () => {
     const payload = {
       app: BACKUP_APP_ID, version: 1, exportedAt: new Date().toISOString(),
-      transactions, initialStats, budgets, expenseCategories, holdings, market,
+      transactions, initialStats, budgets, expenseCategories,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -348,8 +279,6 @@ export default function App() {
         if (data.initialStats) setInitialStats({ ...INITIAL_STATS_DATA, ...data.initialStats });
         if (data.budgets) setBudgets(data.budgets);
         if (Array.isArray(data.expenseCategories)) setExpenseCategories(data.expenseCategories);
-        if (Array.isArray(data.holdings)) setHoldings(data.holdings);
-        if (data.market) setMarket({ ...EMPTY_MARKET, ...data.market });
         setBackupMessage({ ok: true, text: `已匯入 ${data.transactions.length} 筆紀錄` });
       } catch (err: any) {
         setBackupMessage({ ok: false, text: `匯入失敗：${err?.message || '檔案格式不正確'}` });
@@ -400,7 +329,7 @@ export default function App() {
 
   // ================= 每月計算 =================
   // 規則：
-  // 1. 「需要」從當月收入支付。收入 − 需要 = 本月結餘。
+  // 1. 「需要」從當月收入支付。收入 − 需要 − 投資 = 本月結餘（投資是存起來，不算支出）。
   // 2. 「想要」從可花額度支付，不算進本月結餘（和裕堡版本的「投資」相同的位置）。
   // 3. 結餘先補回之前的赤字，剩下的 spendRatio% 變成下個月的可花額度，其餘存進現金存款。
   // 4. 可花額度超用會變成負數，從之後的額度扣回來。
@@ -408,7 +337,7 @@ export default function App() {
     const raw: { [key: string]: MonthlyData } = {};
     const initMonth = (): MonthlyData => ({
       income: 0, reimb: 0, expense: 0, installmentExpense: 0, want: 0, need: 0, advance: 0, savingsExpense: 0,
-      poolToSavings: 0, savingsToPool: 0, goalFromPool: 0, goalFromSavings: 0, goalToSavings: 0, toInvest: 0, investFunding: 0, investBuy: 0,
+      poolToSavings: 0, savingsToPool: 0, goalFromPool: 0, goalFromSavings: 0, goalToSavings: 0, toInvest: 0, investIncome: 0, investFunding: 0, investBuy: 0,
       adjustSavings: 0, adjustPool: 0, categoryMap: {},
     });
     availableMonths.forEach(m => { raw[m] = initMonth(); });
@@ -428,7 +357,8 @@ export default function App() {
           case 'to_goal': if (t.fromSavings) m.goalFromSavings += amount; else m.goalFromPool += amount; break;
           case 'goal_to_savings': m.goalToSavings += amount; break;
           case 'to_invest': m.toInvest += amount; break;
-          case 'invest_buy': m.investBuy += amount; break;
+          case 'invest_buy': m.investBuy += amount; break; // 舊版持倉紀錄，已不使用
+          case 'invest_income': m.investIncome += amount; break;
         }
       } else if (t.type === 'income') {
         if (t.isInvestFunding) m.investFunding += amount; // 不進現金流
@@ -441,7 +371,10 @@ export default function App() {
           return;
         }
         if (t.fromGoal) { /* 夢想帳戶早就存好了，不算本月支出 */ }
-        else if (t.fromSavings) m.savingsExpense += amount;
+        else if (t.fromSavings) {
+          m.savingsExpense += amount;
+          if (t.groupId) m.installmentExpense += amount; // 用存款付的分期（例如車貸）
+        }
         else if (t.tag === 'want') { m.want += amount; }
         else {
           m.expense += amount;
@@ -498,8 +431,9 @@ export default function App() {
       monthlyRemaining -= fromMonthly;
       cumRemaining -= poolOut - fromMonthly;
 
-      investCash += d.investFunding + d.toInvest - d.investBuy;
-      const netIncome = income - d.expense;
+      investCash += d.investFunding + d.toInvest + d.investIncome;
+      // 投資是把錢存起來，不算支出；但這筆錢已經離開，所以要從結餘扣掉
+      const netIncome = income - d.expense - d.investIncome;
       let carryToNext = 0, savingsAddon = 0, deficitFromPool = 0, deficitFromSavings = 0;
 
       if (netIncome < 0) {
@@ -608,7 +542,7 @@ export default function App() {
 
   const openEditMode = (t: Transaction) => {
     if (swipedId === t.id) return;
-    if (t.type === 'adjust') { setDeleteModal({ show: true, id: t.id }); return; } // 校正紀錄只能刪除
+    if (t.type === 'adjust' || t.transferDirection === 'invest_buy') { setDeleteModal({ show: true, id: t.id }); return; } // 校正、舊版買進紀錄只能刪除
     setEditingId(t.id);
     setFormData({
       ...emptyForm(),
@@ -617,8 +551,6 @@ export default function App() {
       fromSavings: t.fromSavings || false, fromGoal: t.fromGoal || false, goal: t.goal || '',
       isReimbursement: t.isReimbursement || false,
       isInvestFunding: t.isInvestFunding || false,
-      holding: t.holding || '',
-      quantity: t.quantity ? String(t.quantity) : '',
       transferDirection: t.transferDirection || 'pool_to_savings',
     });
     setActiveTab('form');
@@ -641,7 +573,7 @@ export default function App() {
     const fromGoal = formData.type === 'expense' && formData.fromGoal;
     const fields = {
       type: formData.type,
-      category: isTransfer ? '資金劃轉' : isIncome ? '收入' : formData.category,
+      category: isTransfer ? (formData.transferDirection === 'invest_income' || formData.transferDirection === 'to_invest' ? '投資' : '資金劃轉') : isIncome ? '收入' : formData.category,
       tag: (isTransfer ? 'transfer' : isIncome ? 'income' : formData.category === '代墊' ? 'advance' : formData.tag) as TxTag,
       transferDirection: isTransfer ? formData.transferDirection : undefined,
       fromSavings: (formData.type === 'expense' && formData.fromSavings) || (isTransfer && formData.transferDirection === 'to_goal' && formData.fromSavings),
@@ -649,8 +581,6 @@ export default function App() {
       goal: (isGoalTransfer || fromGoal) && formData.goal ? formData.goal : undefined,
       isReimbursement: isIncome && !formData.isInvestFunding && formData.isReimbursement,
       isInvestFunding: isIncome && formData.isInvestFunding,
-      holding: isTransfer && formData.transferDirection === 'invest_buy' ? formData.holding : undefined,
-      quantity: isTransfer && formData.transferDirection === 'invest_buy' && Number(formData.quantity) > 0 ? Number(formData.quantity) : undefined,
     };
 
     if (editingId) {
@@ -672,7 +602,7 @@ export default function App() {
 
     const baseId = transactions.length > 0 ? Math.max(...transactions.map(t => t.id)) + 1 : 1;
     const count = Math.round(Number(formData.installmentCount));
-    const shouldInstallment = formData.type === 'expense' && formData.isInstallment && !fields.fromSavings && !fields.fromGoal && fields.tag !== 'advance' && count > 1;
+    const shouldInstallment = formData.type === 'expense' && formData.isInstallment && !fields.fromGoal && fields.tag !== 'advance' && count > 1;
 
     if (shouldInstallment) {
       const per = Math.floor(amount / count);
@@ -752,6 +682,12 @@ export default function App() {
               <span><span style={{ color: THEME.accent }} className="font-bold">下月可花 ${formatMoney(projectedSpend)}</span><span className="text-gray-300 mx-1.5">|</span><span className="font-bold">存款 ${formatMoney(projectedSave)}</span></span>
             </div>
           )}
+          {(s.investIncome > 0 || s.savingsAddon > 0) && (
+            <div className="mt-3 pt-3 border-t border-gray-100 flex justify-between text-sm tabular-nums">
+              <span className="text-gray-500">本月存下</span>
+              <span className="font-bold" style={{ color: THEME.success }}>${formatMoney(s.investIncome + s.savingsAddon)}<span className="text-xs font-medium text-gray-400">（投資 ${formatMoney(s.investIncome)}＋存款 ${formatMoney(s.savingsAddon)}）</span></span>
+            </div>
+          )}
           {s.accumulatedDeficit > 0 && (
             <div className="mt-3 pt-3 border-t border-gray-100 flex justify-between text-sm tabular-nums">
               <span className="text-red-500">超支待補</span><span className="font-bold text-red-500">−${formatMoney(s.accumulatedDeficit)}</span>
@@ -793,6 +729,7 @@ export default function App() {
           <div className="text-right space-y-1">
             <div className="flex items-center gap-2 justify-end"><span className={sub}>收入</span><span className="text-sm font-bold tabular-nums" style={{ color: THEME.success }}>+${formatMoney(s.income)}</span></div>
             <div className="flex items-center gap-2 justify-end"><span className={sub}>需要</span><span className="text-sm font-bold tabular-nums" style={{ color: THEME.danger }}>-${formatMoney(s.expense)}</span></div>
+            {s.investIncome > 0 && <div className="flex items-center gap-2 justify-end"><span className={sub}>投資（存起來）</span><span className="text-sm font-bold tabular-nums text-black">${formatMoney(s.investIncome)}</span></div>}
           </div>
         </CardContainer>
 
@@ -870,7 +807,7 @@ export default function App() {
                 <ResponsiveContainer width="100%" height="100%">
                   <RePieChart>
                     <Pie onClick={(data: any) => { setFilterCategory(data.name); setActiveTab('history'); }} data={stats.pieData} cx="50%" cy="50%" innerRadius={65} outerRadius={85} paddingAngle={4} dataKey="value" stroke="none" cursor="pointer">
-                      {stats.pieData.map((entry, i) => <Cell key={`cell-${i}`} fill={COLORS[i % COLORS.length]} />)}
+                      {stats.pieData.map((_entry, i) => <Cell key={`cell-${i}`} fill={COLORS[i % COLORS.length]} />)}
                     </Pie>
                     <RechartsTooltip contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }} />
                   </RePieChart>
@@ -920,7 +857,6 @@ export default function App() {
     const fs = stats.getMonthStats(formMonth);
     let poolLimit = poolOf(fs);
     let savingsLimit = fs.savings;
-    let investLimit = fs.investCash;
 
     // 編輯時，先把原本那筆加回來
     const original = editingId ? transactions.find(t => t.id === editingId) : undefined;
@@ -934,12 +870,10 @@ export default function App() {
         const dir = original.transferDirection;
         if (dir === 'pool_to_savings' || (dir === 'to_goal' && !original.fromSavings)) poolLimit += a;
         if (dir === 'savings_to_pool' || dir === 'to_invest' || (dir === 'to_goal' && original.fromSavings)) savingsLimit += a;
-        if (dir === 'invest_buy') investLimit += a;
       }
     }
     poolLimit = Math.round(poolLimit);
     savingsLimit = Math.round(savingsLimit);
-    investLimit = Math.round(investLimit);
     const amount = Number(formData.amount) || 0;
 
     const isExpense = formData.type === 'expense';
@@ -954,13 +888,14 @@ export default function App() {
     const isGoalMissing = needsGoal && !formData.goal;
     const isGoalInsufficient = !!formData.goal && ((isTransfer && dir === 'goal_to_savings') || (isExpense && formData.fromGoal)) && amount > goalBalance;
     const usesSavings = (isExpense && formData.fromSavings) || (isTransfer && (dir === 'savings_to_pool' || dir === 'to_invest' || (dir === 'to_goal' && formData.fromSavings)));
-    const isSavingsInsufficient = usesSavings && amount > savingsLimit;
+    const installmentCount = Math.max(1, Math.round(Number(formData.installmentCount)) || 1);
+    // 分期只要第一期付得出來就好
+    const savingsNeeded = isExpense && formData.isInstallment && !editingId ? Math.ceil(amount / installmentCount) : amount;
+    const isSavingsInsufficient = usesSavings && savingsNeeded > savingsLimit;
     const usesPoolTransfer = isTransfer && (dir === 'pool_to_savings' || (dir === 'to_goal' && !formData.fromSavings));
     const isPoolTransferInsufficient = usesPoolTransfer && amount > poolLimit;
-    const isInvestBuy = isTransfer && dir === 'invest_buy';
-    const isInvestInsufficient = isInvestBuy && amount > investLimit;
-    const isHoldingMissing = isInvestBuy && !formData.holding;
-    const isSubmitDisabled = !formData.amount || isInvestInsufficient || isHoldingMissing || isGoalMissing || isGoalInsufficient || isSavingsInsufficient || isPoolTransferInsufficient;
+    const isInvestMode = isTransfer && (dir === 'invest_income' || dir === 'to_invest');
+    const isSubmitDisabled = !formData.amount || isGoalMissing || isGoalInsufficient || isSavingsInsufficient || isPoolTransferInsufficient;
 
     const transferButton = (d: TransferDirection, label: string, wide = false) => (
       <button onClick={() => setFormData({ ...formData, transferDirection: d, fromSavings: false, goal: '' })}
@@ -981,7 +916,8 @@ export default function App() {
         <div className="bg-gray-200 p-0.5 rounded-lg flex mb-4">
           <button onClick={() => setFormData({ ...formData, type: 'expense', category: getDefaultCategory(), tag: 'need', isReimbursement: false, isInvestFunding: false })} className={`flex-1 py-1.5 text-sm font-bold rounded-md transition ${isExpense ? 'bg-white text-black shadow-sm' : 'text-gray-600'}`}>支出</button>
           <button onClick={() => setFormData({ ...formData, type: 'income', category: '收入', tag: 'income', fromSavings: false, fromGoal: false, goal: '' })} className={`flex-1 py-1.5 text-sm font-bold rounded-md transition ${formData.type === 'income' ? 'bg-white text-black shadow-sm' : 'text-gray-600'}`}>收入</button>
-          <button onClick={() => setFormData({ ...formData, type: 'transfer', category: '資金劃轉', tag: 'transfer', transferDirection: 'pool_to_savings', fromSavings: false, fromGoal: false, goal: '', isReimbursement: false, isInvestFunding: false })} className={`flex-1 py-1.5 text-sm font-bold rounded-md transition ${isTransfer ? 'bg-white text-black shadow-sm' : 'text-gray-600'}`}>劃轉</button>
+          <button onClick={() => setFormData({ ...formData, type: 'transfer', category: '投資', tag: 'transfer', transferDirection: 'invest_income', fromSavings: false, fromGoal: false, goal: '', isReimbursement: false, isInvestFunding: false, isInstallment: false })} className={`flex-1 py-1.5 text-sm font-bold rounded-md transition ${isInvestMode ? 'bg-white text-black shadow-sm' : 'text-gray-600'}`}>投資</button>
+          <button onClick={() => setFormData({ ...formData, type: 'transfer', category: '資金劃轉', tag: 'transfer', transferDirection: 'pool_to_savings', fromSavings: false, fromGoal: false, goal: '', isReimbursement: false, isInvestFunding: false, isInstallment: false })} className={`flex-1 py-1.5 text-sm font-bold rounded-md transition ${isTransfer && !isInvestMode ? 'bg-white text-black shadow-sm' : 'text-gray-600'}`}>劃轉</button>
         </div>
 
         <div className="bg-white rounded-2xl overflow-hidden">
@@ -1010,43 +946,31 @@ export default function App() {
                 style={{ backgroundImage: `url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='currentColor'%3e%3cpath stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M19 9l-7 7-7-7'%3e%3c/path%3e%3c/svg%3e")`, backgroundPosition: 'right center', backgroundRepeat: 'no-repeat', backgroundSize: '1em 1em' }}>
                 {expenseCategories.map(c => <option key={c} value={c}>{c}</option>)}
               </select>
-            ) : <span className="text-base font-medium text-gray-600">{isTransfer ? '資金劃轉' : '收入'}</span>}
+            ) : <span className="text-base font-medium text-gray-600">{isInvestMode ? '投資' : isTransfer ? '資金劃轉' : '收入'}</span>}
           </div>
         </div>
 
         <div className="bg-white rounded-2xl overflow-hidden">
-          {isTransfer ? (
+          {isInvestMode ? (
+            <div className="p-4 flex flex-col gap-2">
+              <p className="text-xs font-bold text-gray-400 px-2">資金來源</p>
+              <div onClick={() => setFormData({ ...formData, transferDirection: 'invest_income' })} className={`flex items-center justify-between cursor-pointer p-2 rounded-lg ${dir === 'invest_income' ? 'bg-gray-100' : ''}`}>
+                <span className="text-base text-gray-900">本月收入</span>
+                <input type="radio" checked={dir === 'invest_income'} onChange={() => {}} className="w-5 h-5 accent-black" />
+              </div>
+              {sourceRow(dir === 'to_invest', () => setFormData({ ...formData, transferDirection: 'to_invest' }), '現金存款', savingsLimit)}
+              {isSavingsInsufficient && <ErrorLine text="餘額不足" />}
+            </div>
+          ) : isTransfer ? (
             <div className="p-4 flex flex-col gap-4">
               <div className="grid grid-cols-2 gap-3">
                 {transferButton('pool_to_savings', '可花 ➔ 存款')}
                 {transferButton('savings_to_pool', '存款 ➔ 可花')}
                 {transferButton('to_goal', '存入夢想帳戶')}
                 {transferButton('goal_to_savings', '夢想帳戶 ➔ 存款')}
-                {transferButton('to_invest', '存款 ➔ 投資帳戶')}
-                {transferButton('invest_buy', '投資帳戶 ➔ 買股票')}
               </div>
               {(dir === 'pool_to_savings') && sourceRow(true, () => {}, '可花額度', poolLimit)}
-              {(dir === 'savings_to_pool' || dir === 'to_invest') && sourceRow(true, () => {}, '現金存款', savingsLimit)}
-              {isInvestBuy && (
-                <div className="space-y-3">
-                  {sourceRow(true, () => {}, '投資帳戶', investLimit)}
-                  <p className="text-xs font-bold text-gray-400 pt-1">買進標的</p>
-                  <div className="flex flex-wrap gap-2">
-                    {holdings.map(h => (
-                      <button key={h.name} type="button" onClick={() => setFormData({ ...formData, holding: formData.holding === h.name ? '' : h.name })}
-                        className={`px-3 py-1.5 rounded-full text-sm font-bold border transition ${formData.holding === h.name ? 'bg-black text-white border-black' : 'bg-white text-gray-500 border-gray-200'}`}>{h.name}</button>
-                    ))}
-                  </div>
-                  <div className="flex items-center justify-between bg-gray-50 rounded-xl px-3 py-2 border border-gray-100">
-                    <span className="text-xs font-bold text-gray-500">買到的股數</span>
-                    <input type="text" inputMode="decimal" placeholder="0" value={formData.quantity}
-                      onChange={e => { if (/^\d*\.?\d*$/.test(e.target.value)) setFormData({ ...formData, quantity: e.target.value }); }}
-                      className="text-right text-sm font-bold text-black bg-transparent outline-none w-32" />
-                  </div>
-                  {isHoldingMissing && <ErrorLine text="請選擇標的" />}
-                  {isInvestInsufficient && <ErrorLine text="投資帳戶餘額不足" />}
-                </div>
-              )}
+              {dir === 'savings_to_pool' && sourceRow(true, () => {}, '現金存款', savingsLimit)}
               {(dir === 'to_goal' || dir === 'goal_to_savings') && (
                 <div className="space-y-3">
                   <p className="text-xs font-bold text-gray-400">夢想帳戶</p>
@@ -1084,7 +1008,7 @@ export default function App() {
                   <span className="text-xs font-bold">超過可花額度 ${formatMoney(amount - Math.max(0, poolLimit))}，會從下個月扣回</span>
                 </div>
               )}
-              {!isAdvance && optionRow(formData.fromSavings, () => setFormData({ ...formData, fromSavings: !formData.fromSavings, fromGoal: false, goal: '', isInstallment: false }), <PiggyBank className="w-4 h-4" />, '用現金存款支付', `餘額: $${formatMoney(savingsLimit)}`)}
+              {!isAdvance && optionRow(formData.fromSavings, () => setFormData({ ...formData, fromSavings: !formData.fromSavings, fromGoal: false, goal: '' }), <PiggyBank className="w-4 h-4" />, '用現金存款支付', `餘額: $${formatMoney(savingsLimit)}`)}
               {isExpense && formData.fromSavings && isSavingsInsufficient && <ErrorLine text="餘額不足" />}
               {!isAdvance && optionRow(formData.fromGoal, () => setFormData({ ...formData, fromGoal: !formData.fromGoal, fromSavings: false, goal: '', isInstallment: false }), <Heart className="w-4 h-4" />, '用夢想帳戶支付')}
               {formData.fromGoal && (
@@ -1099,7 +1023,7 @@ export default function App() {
           ) : (
             <div className="p-4 flex flex-col gap-3">
               {optionRow(formData.isReimbursement, () => setFormData({ ...formData, isReimbursement: !formData.isReimbursement, isInvestFunding: false }), <Tag className="w-4 h-4" />, '代墊還款')}
-              {optionRow(formData.isInvestFunding, () => setFormData({ ...formData, isInvestFunding: !formData.isInvestFunding, isReimbursement: false }), <TrendingUp className="w-4 h-4" />, '投資資金（不能花）', `進投資帳戶・目前 $${formatMoney(investLimit)}`)}
+              {optionRow(formData.isInvestFunding, () => setFormData({ ...formData, isInvestFunding: !formData.isInvestFunding, isReimbursement: false }), <TrendingUp className="w-4 h-4" />, '家人給的投資資金', '不算收入，直接算進累積投資')}
             </div>
           )}
         </div>
@@ -1108,7 +1032,7 @@ export default function App() {
           <input type="text" placeholder="新增備註..." value={formData.note} onChange={e => setFormData({ ...formData, note: e.target.value })} className="w-full text-base bg-transparent outline-none placeholder-gray-400" />
         </div>
 
-        {isExpense && !isAdvance && !editingId && !formData.fromSavings && !formData.fromGoal && (
+        {isExpense && !isAdvance && !editingId && !formData.fromGoal && (
           <div className="bg-white rounded-2xl overflow-hidden p-5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3"><div className="w-9 h-9 rounded-full bg-gray-100 flex items-center justify-center text-black"><CreditCard className="w-5 h-5" /></div><span className="text-base font-bold text-gray-900">分期付款</span></div>
@@ -1151,6 +1075,7 @@ export default function App() {
       case 'to_goal': return `存入${t.goal || '夢想'}`;
       case 'goal_to_savings': return `${t.goal || '夢想'}➔存款`;
       case 'to_invest': return '存款➔投資';
+      case 'invest_income': return '本月投資';
       case 'invest_buy': return `買進${t.holding ? ` ${t.holding}` : ''}`;
       default: return '劃轉';
     }
@@ -1282,105 +1207,73 @@ export default function App() {
     );
   };
 
-  // ================= 投資：只追蹤持倉 =================
-  const priceOf = (h: Holding): { price: number | null; source: 'market' | 'manual' | null } => {
-    if (market.prices[h.name] !== undefined) return { price: market.prices[h.name], source: 'market' };
-    if (h.manualPrice) return { price: h.manualPrice, source: 'manual' };
-    return { price: null, source: null };
-  };
-
-  // 目前持倉 = 設定裡的起始股數／成本 + 之後「投資帳戶 ➔ 買股票」的紀錄
-  const effectiveHoldings = () => {
-    const today = getLocalDayString();
-    return holdings.map(h => {
-      const buys = transactions.filter(t => t.type === 'transfer' && t.transferDirection === 'invest_buy' && t.holding === h.name && t.date <= today);
-      return {
-        ...h,
-        quantity: (h.quantity || 0) + buys.reduce((s, t) => s + (t.quantity || 0), 0),
-        cost: (h.cost || 0) + buys.reduce((s, t) => s + t.amount, 0),
-        bought: buys.length,
-      };
-    });
-  };
-
+  // ================= 投資：只記錄投入了多少錢 =================
   const renderInvestmentView = () => {
-    const investCash = Math.round(stats.getMonthStats(getLocalMonthString()).investCash);
-    const rows = effectiveHoldings().map((h, i) => {
-      const { price, source } = priceOf(h);
-      const value = price !== null ? h.quantity * price : null;
-      return { ...h, price, source, value, pnl: value !== null ? value - h.cost : null, color: COLORS[i % COLORS.length] };
+    // 逐月加總：本月收入、現金存款、家人給的
+    const byMonth: { [m: string]: { income: number; savings: number; family: number } } = {};
+    transactions.forEach(t => {
+      const m = t.date.substring(0, 7);
+      const add = (k: 'income' | 'savings' | 'family') => { (byMonth[m] = byMonth[m] || { income: 0, savings: 0, family: 0 })[k] += t.amount; };
+      if (t.type === 'transfer' && t.transferDirection === 'invest_income') add('income');
+      else if (t.type === 'transfer' && t.transferDirection === 'to_invest') add('savings');
+      else if (t.type === 'income' && t.isInvestFunding) add('family');
     });
-    const priced = rows.filter(r => r.value !== null);
-    const totalValue = priced.reduce((s, r) => s + (r.value || 0), 0);
-    const totalCost = priced.reduce((s, r) => s + r.cost, 0);
-    const totalPnl = totalValue - totalCost;
-    const pnlColor = (v: number) => (Math.round(v) === 0 ? 'text-gray-500' : v > 0 ? 'text-green-600' : 'text-red-500');
-    const pct = (v: number, base: number) => (base > 0 ? `${v >= 0 ? '+' : ''}${((v / base) * 100).toFixed(1)}%` : '');
-    const fetchedAt = market.fetchedAt ? new Date(market.fetchedAt) : null;
+    const today = getLocalDayString();
+    const upTo = (k: 'income' | 'savings' | 'family') => transactions
+      .filter(t => t.date <= today && (k === 'income' ? t.type === 'transfer' && t.transferDirection === 'invest_income'
+        : k === 'savings' ? t.type === 'transfer' && t.transferDirection === 'to_invest'
+        : t.type === 'income' && t.isInvestFunding))
+      .reduce((sum, t) => sum + t.amount, 0);
+    const own = upTo('income') + upTo('savings');
+    const family = upTo('family');
+    const base = initialStats.investCash || 0;
+    const total = base + own + family;
+    const months = Object.keys(byMonth).sort().reverse().slice(0, 12);
+    const monthTotal = (m: string) => byMonth[m].income + byMonth[m].savings + byMonth[m].family;
+    const maxMonth = Math.max(1, ...months.map(monthTotal));
+    const thisMonth = byMonth[getLocalMonthString()];
 
     return (
       <div className="space-y-4 pb-4 pt-2">
         <h2 className="text-3xl font-bold text-black tracking-tight px-1">投資</h2>
 
-        {initialStats.priceCsvUrl && (
-          <CardContainer className="px-5 py-3.5 flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <p className="text-sm font-bold text-gray-900">市場價格</p>
-              <p className={`text-xs mt-0.5 truncate ${marketStatus === 'error' ? 'text-red-500 font-bold' : 'text-gray-400'}`}>
-                {marketStatus === 'error' ? marketError : fetchedAt ? `上次更新 ${fetchedAt.toLocaleString()}` : '尚未更新'}
-              </p>
-            </div>
-            <button onClick={refreshMarket} disabled={marketStatus === 'loading'} className="flex-shrink-0 flex items-center gap-1.5 bg-black text-white px-3.5 py-2 rounded-xl text-xs font-bold disabled:opacity-50">
-              <RefreshCcw className={`w-3.5 h-3.5 ${marketStatus === 'loading' ? 'animate-spin' : ''}`} />{marketStatus === 'loading' ? '更新中' : '更新價格'}
-            </button>
-          </CardContainer>
-        )}
-
         <CardContainer className="p-5">
-          <div className="flex items-center justify-between mb-1">
-            <p className="text-sm text-gray-500">總市值</p>
-            <button onClick={() => { setSettingsPage('holdings'); setActiveTab('settings'); }} className="text-sm font-bold" style={{ color: THEME.accent }}>編輯持倉</button>
-          </div>
-          <p className="text-3xl font-bold tracking-tight tabular-nums">${formatMoney(totalValue)}</p>
-          {totalCost > 0 && (
-            <div className="flex justify-between items-baseline mt-2 text-sm tabular-nums">
-              <span className="text-gray-500">成本 ${formatMoney(totalCost)}</span>
-              <span className={`font-bold ${pnlColor(totalPnl)}`}>{signedMoney(totalPnl)} {pct(totalPnl, totalCost)}</span>
-            </div>
-          )}
-          {totalValue > 0 && (
+          <p className="text-sm text-gray-500 mb-1">累積投入</p>
+          <p className="text-3xl font-bold tracking-tight tabular-nums">${formatMoney(total)}</p>
+          {total > 0 && (
             <div className="flex h-2.5 w-full rounded-full overflow-hidden bg-gray-100 mt-4">
-              {priced.filter(r => (r.value || 0) > 0).map(r => <div key={r.name} className="h-full" style={{ width: `${((r.value || 0) / totalValue) * 100}%`, backgroundColor: r.color }}></div>)}
+              <div className="h-full" style={{ width: `${(base / total) * 100}%`, backgroundColor: '#AAB3AB' }}></div>
+              <div className="h-full" style={{ width: `${(own / total) * 100}%`, backgroundColor: THEME.accent }}></div>
+              <div className="h-full" style={{ width: `${(family / total) * 100}%`, backgroundColor: '#264653' }}></div>
             </div>
           )}
+          <div className="mt-3 space-y-1.5 text-sm tabular-nums">
+            {base > 0 && <div className="flex justify-between"><span className="flex items-center gap-2 text-gray-500"><span className="w-2 h-2 rounded-full" style={{ backgroundColor: '#AAB3AB' }}></span>之前已投資</span><span className="font-bold">${formatMoney(base)}</span></div>}
+            <div className="flex justify-between"><span className="flex items-center gap-2 text-gray-500"><span className="w-2 h-2 rounded-full" style={{ backgroundColor: THEME.accent }}></span>自己存的</span><span className="font-bold">${formatMoney(own)}</span></div>
+            <div className="flex justify-between"><span className="flex items-center gap-2 text-gray-500"><span className="w-2 h-2 rounded-full" style={{ backgroundColor: '#264653' }}></span>家人給的</span><span className="font-bold">${formatMoney(family)}</span></div>
+          </div>
         </CardContainer>
 
-        <CardContainer className="px-4 py-3 flex justify-between items-baseline">
-          <span className="text-base text-black">投資帳戶現金</span>
-          <span className={`text-base font-bold tabular-nums ${investCash < 0 ? 'text-red-500' : 'text-black'}`}>{investCash < 0 ? '−' : ''}${formatMoney(Math.abs(investCash))}</span>
+        <CardContainer className="px-5 py-3.5 flex justify-between items-baseline">
+          <span className="text-base text-black">本月投入</span>
+          <span className="text-xl font-bold tabular-nums">${formatMoney(thisMonth ? monthTotal(getLocalMonthString()) : 0)}</span>
         </CardContainer>
 
-        <CardContainer className="divide-y divide-gray-100">
-          {rows.length === 0 && <div className="px-4 py-6 text-center text-sm text-gray-400">尚無持倉</div>}
-          {rows.map(r => (
-            <div key={r.name} className="px-4 py-3">
-              <div className="flex justify-between items-baseline">
-                <div className="flex items-center gap-2">
-                  <div className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: r.color }}></div>
-                  <span className="text-base font-bold text-black">{r.name}</span>
-                  {totalValue > 0 && r.value !== null && <span className="text-xs text-gray-400 tabular-nums">{(((r.value || 0) / totalValue) * 100).toFixed(0)}%</span>}
+        <CardContainer className="px-5 py-4">
+          <h3 className="text-base font-bold text-black mb-3">每月投入</h3>
+          {months.length === 0 ? <p className="text-sm text-gray-400 text-center py-4">尚無紀錄</p> : (
+            <div className="space-y-2.5">
+              {months.map(m => (
+                <div key={m} className="flex items-center gap-3">
+                  <span className="w-16 text-xs text-gray-500 tabular-nums">{m}</span>
+                  <div className="flex-1 h-2 bg-gray-100 rounded-full overflow-hidden">
+                    <div className="h-full rounded-full" style={{ width: `${(monthTotal(m) / maxMonth) * 100}%`, backgroundColor: THEME.accent }}></div>
+                  </div>
+                  <span className="w-20 text-right text-sm font-bold tabular-nums">${formatMoney(monthTotal(m))}</span>
                 </div>
-                <span className="text-base font-bold tabular-nums">{r.value !== null ? `$${formatMoney(r.value)}` : '沒有價格'}</span>
-              </div>
-              <div className="flex justify-between items-baseline mt-0.5 text-sm tabular-nums">
-                <span className="text-gray-500">
-                  {r.quantity.toLocaleString(undefined, { maximumFractionDigits: 4 })} 股{r.price !== null && ` × $${r.price.toLocaleString(undefined, { maximumFractionDigits: 2 })}`}
-                  {r.source === 'manual' && <span className="text-gray-400">（手動）</span>}
-                </span>
-                {r.pnl !== null && r.cost > 0 && <span className={`font-bold ${pnlColor(r.pnl)}`}>{signedMoney(r.pnl)} {pct(r.pnl, r.cost)}</span>}
-              </div>
+              ))}
             </div>
-          ))}
+          )}
         </CardContainer>
       </div>
     );
@@ -1448,16 +1341,8 @@ export default function App() {
     const usagePercent = Math.min((storageUsage / (5 * 1024 * 1024)) * 100, 100);
     const PAGE_TITLES: { [key: string]: string } = {
       categories: '分類與預算', ratio: '結餘分配', goals: '夢想帳戶', initial: '起始數值', installments: '分期付款',
-      holdings: '持倉', market: '市場價格', reconcile: '餘額校正', backup: '備份與匯入',
+      reconcile: '餘額校正', backup: '備份與匯入',
     };
-    const sheetFx = market.fx?.USDTWD;
-    const updateHolding = (idx: number, patch: Partial<Holding>) => setHoldings(holdings.map((h, i) => (i === idx ? { ...h, ...patch } : h)));
-    const decimalRow = (key: string, label: string, current: number | undefined, apply: (n: number) => void, placeholder = '0') => (
-      <InputRow label={label} inputMode="decimal" placeholder={placeholder}
-        value={numDrafts[key] ?? (current ? String(current) : '')}
-        onChange={v => { if (/^\d*\.?\d*$/.test(v)) { setNumDrafts(prev => ({ ...prev, [key]: v })); apply(Number(v) || 0); } }} />
-    );
-
     const renderPage = () => {
       switch (settingsPage) {
         case 'categories':
@@ -1559,83 +1444,8 @@ export default function App() {
             <CardContainer className="divide-y divide-gray-100">
               <InputRow label="現金存款" value={initialStats.savings || ''} onChange={v => setNumber('savings', v)} />
               <InputRow label="第一個月可花" value={initialStats.initialPool || ''} onChange={v => setNumber('initialPool', v)} />
-              <InputRow label="投資帳戶現金" value={initialStats.investCash || ''} onChange={v => setNumber('investCash', v)} />
+              <InputRow label="之前已投資金額" value={initialStats.investCash || ''} onChange={v => setNumber('investCash', v)} />
             </CardContainer>
-          );
-
-        case 'holdings':
-          return (
-            <>
-              {holdings.map((h, idx) => {
-                const { price, source } = priceOf(h);
-                const eff = effectiveHoldings()[idx];
-                return (
-                  <div key={h.name}>
-                    <div className="flex items-center justify-between px-4 mb-1.5">
-                      <span className="text-sm text-gray-500">{h.name}</span>
-                      <button onClick={() => setHoldings(holdings.filter((_, i) => i !== idx))} className="text-sm text-red-500">移除</button>
-                    </div>
-                    <CardContainer className="divide-y divide-gray-100">
-                      {decimalRow(`${h.name}:qty`, '起始股數', h.quantity, n => updateHolding(idx, { quantity: n }))}
-                      <div className="px-4 py-3 flex items-center justify-between">
-                        <span className="text-base text-black">成本幣別</span>
-                        <div className="flex bg-gray-100 p-0.5 rounded-lg">
-                          {(['TWD', 'USD'] as const).map(c => {
-                            const on = (h.costUsd !== undefined) === (c === 'USD');
-                            return (
-                              <button key={c} onClick={() => {
-                                if (on) return;
-                                if (c === 'USD') { const fx = h.costFx || sheetFx || 0; updateHolding(idx, { costUsd: fx > 0 && h.cost ? Math.round((h.cost / fx) * 100) / 100 : 0, costFx: fx || undefined }); }
-                                else updateHolding(idx, { costUsd: undefined, costFx: undefined });
-                                setNumDrafts(prev => { const n = { ...prev }; delete n[`${h.name}:usd`]; delete n[`${h.name}:fx`]; return n; });
-                              }} className={`px-3 py-1 text-xs font-bold rounded-md transition ${on ? 'bg-white shadow-sm text-black' : 'text-gray-400'}`}>{c === 'TWD' ? '台幣' : '美金'}</button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                      {h.costUsd === undefined ? (
-                        <InputRow label="起始成本" value={h.cost || ''} onChange={v => { if (/^\d*$/.test(v)) updateHolding(idx, { cost: Number(v) || 0 }); }} />
-                      ) : (() => {
-                        const fx = h.costFx || sheetFx || 0;
-                        const apply = (usd: number, rate: number) => updateHolding(idx, { costUsd: usd, costFx: rate || undefined, cost: rate > 0 ? Math.round(usd * rate) : 0 });
-                        return (
-                          <>
-                            {decimalRow(`${h.name}:usd`, '起始成本（美金）', h.costUsd, n => apply(n, fx))}
-                            {decimalRow(`${h.name}:fx`, '匯率（台幣／美元）', fx, n => apply(h.costUsd || 0, n), sheetFx ? String(sheetFx) : '例如 31.5')}
-                            <div className="px-4 py-3 flex justify-between"><span className="text-base text-black">換算台幣成本</span><span className="text-base tabular-nums font-bold">{fx > 0 ? `$${formatMoney(h.cost)}` : '請輸入匯率'}</span></div>
-                          </>
-                        );
-                      })()}
-                      {eff && eff.bought > 0 && (
-                        <div className="px-4 py-3 flex justify-between"><span className="text-base text-black">目前（含 {eff.bought} 筆買進）</span><span className="text-base tabular-nums text-gray-600">{eff.quantity.toLocaleString(undefined, { maximumFractionDigits: 4 })} 股・${formatMoney(eff.cost)}</span></div>
-                      )}
-                      {source === 'market'
-                        ? <div className="px-4 py-3 flex justify-between"><span className="text-base text-black">目前價格</span><span className="text-base tabular-nums text-gray-400">${price!.toLocaleString(undefined, { maximumFractionDigits: 2 })}</span></div>
-                        : decimalRow(`${h.name}:price`, '手動價格（台幣）', h.manualPrice, n => updateHolding(idx, { manualPrice: n || undefined }), '未設定')}
-                    </CardContainer>
-                  </div>
-                );
-              })}
-              <div>
-                <SectionHeader>新增持倉</SectionHeader>
-                <CardContainer className="p-4 flex gap-2">
-                  <input type="text" placeholder="例如 0056" value={newHoldingName} onChange={e => setNewHoldingName(e.target.value)} className="flex-1 min-w-0 bg-gray-100 rounded-xl px-3 py-2 text-base outline-none" />
-                  <button onClick={() => { const n = newHoldingName.trim(); if (!n || holdings.some(h => h.name === n)) return; setHoldings([...holdings, { name: n, quantity: 0, cost: 0 }]); setNewHoldingName(''); }} disabled={!newHoldingName.trim()} className="px-3 py-2 rounded-xl text-white disabled:opacity-40" style={{ backgroundColor: THEME.accent }} aria-label="新增持倉"><Plus className="w-5 h-5" /></button>
-                </CardContainer>
-              </div>
-            </>
-          );
-
-        case 'market':
-          return (
-            <div>
-              <SectionHeader>試算表 CSV 網址</SectionHeader>
-              <CardContainer className="p-4">
-                <textarea rows={3} placeholder="https://docs.google.com/spreadsheets/d/e/.../pub?...output=csv" value={initialStats.priceCsvUrl || ''}
-                  onChange={e => setInitialStats(prev => ({ ...prev, priceCsvUrl: e.target.value.trim() }))}
-                  className="w-full text-sm text-gray-600 outline-none resize-none bg-transparent break-all" />
-              </CardContainer>
-            </div>
           );
 
         case 'reconcile':
@@ -1696,13 +1506,6 @@ export default function App() {
             <NavRow label="夢想帳戶" detail={goalCount > 0 ? `${goalCount} 個` : '未設定'} onClick={() => setSettingsPage('goals')} />
             <NavRow label="分期付款" detail={installmentCount > 0 ? `${installmentCount} 筆進行中` : '無'} onClick={() => setSettingsPage('installments')} />
             <NavRow label="起始數值" onClick={() => setSettingsPage('initial')} />
-          </CardContainer>
-        </div>
-        <div>
-          <SectionHeader>投資</SectionHeader>
-          <CardContainer className="divide-y divide-gray-100">
-            <NavRow label="持倉" detail={`${holdings.length} 檔`} onClick={() => setSettingsPage('holdings')} />
-            <NavRow label="市場價格" detail={initialStats.priceCsvUrl ? '已連結' : '未設定'} onClick={() => setSettingsPage('market')} />
           </CardContainer>
         </div>
         <div>
