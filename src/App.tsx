@@ -15,7 +15,7 @@ const KEY = {
 };
 const BACKUP_APP_ID = 'alice-budget';
 const APP_NAME = 'Alice 記帳';
-const APP_VERSION = 'v2.0';
+const APP_VERSION = 'v2.1';
 
 // --- Type Definitions ---
 type TxTag = 'need' | 'want' | 'advance' | 'income' | 'transfer';
@@ -55,6 +55,7 @@ interface StatsData {
   initialPool: number;          // 第一個月的可花額度
   investCash?: number;          // 起始投資帳戶現金
   spendRatio: number;           // 結餘有幾 % 變成下個月的可花額度
+  poolCategories?: string[];    // 用可花額度支付的分類（預設：周邊）
   priceCsvUrl?: string;
   goals?: Goal[];
 }
@@ -62,10 +63,11 @@ interface StatsData {
 interface MonthlyData {
   income: number;
   reimb: number;                // 代墊還款
-  expense: number;              // 需要（從當月收入支付）
+  expense: number;              // 從當月收入支付的支出（需要＋不是周邊的想要）
   installmentExpense: number;
-  want: number;                 // 想要（從可花額度支付）
-  need: number;
+  pool: number;                 // 從可花額度支付（周邊等分類）
+  want: number;                 // 標成「想要」的支出（分析用）
+  need: number;                 // 標成「需要」的支出（分析用）
   advance: number;              // 本月代墊
   savingsExpense: number;       // 從現金存款支付
   poolToSavings: number;
@@ -204,6 +206,8 @@ export default function App() {
   const [reconcileTarget, setReconcileTarget] = useState<'savings' | 'pool'>('savings');
 
   const spendRatio = Math.min(100, Math.max(0, initialStats.spendRatio ?? 50));
+  const poolCategories = initialStats.poolCategories ?? ['周邊'];
+  const isPoolCategory = (c: string) => poolCategories.includes(c);
 
   const availableMonths = useMemo(() => {
     const months = new Set(transactions.map(t => t.date.substring(0, 7)));
@@ -330,13 +334,13 @@ export default function App() {
   // ================= 每月計算 =================
   // 規則：
   // 1. 「需要」從當月收入支付。收入 − 需要 − 投資 = 本月結餘（投資是存起來，不算支出）。
-  // 2. 「想要」從可花額度支付，不算進本月結餘（和裕堡版本的「投資」相同的位置）。
+  // 2. 只有指定分類（預設「周邊」）從可花額度支付，不算進本月結餘；其他支出（需要或想要）都從當月收入扣。
   // 3. 結餘先補回之前的赤字，剩下的 spendRatio% 變成下個月的可花額度，其餘存進現金存款。
   // 4. 可花額度超用會變成負數，從之後的額度扣回來。
   const stats = useMemo(() => {
     const raw: { [key: string]: MonthlyData } = {};
     const initMonth = (): MonthlyData => ({
-      income: 0, reimb: 0, expense: 0, installmentExpense: 0, want: 0, need: 0, advance: 0, savingsExpense: 0,
+      income: 0, reimb: 0, expense: 0, installmentExpense: 0, pool: 0, want: 0, need: 0, advance: 0, savingsExpense: 0,
       poolToSavings: 0, savingsToPool: 0, goalFromPool: 0, goalFromSavings: 0, goalToSavings: 0, toInvest: 0, investIncome: 0, investFunding: 0, investBuy: 0,
       adjustSavings: 0, adjustPool: 0, categoryMap: {},
     });
@@ -375,13 +379,12 @@ export default function App() {
           m.savingsExpense += amount;
           if (t.groupId) m.installmentExpense += amount; // 用存款付的分期（例如車貸）
         }
-        else if (t.tag === 'want') { m.want += amount; }
         else {
-          m.expense += amount;
-          m.need += amount;
+          // 只有指定的分類（周邊）從可花額度扣，其他支出都從當月收入扣
+          if (isPoolCategory(t.category)) m.pool += amount; else m.expense += amount;
+          if (t.tag === 'want') m.want += amount; else m.need += amount;
           if (t.groupId) m.installmentExpense += amount;
         }
-        if (t.tag === 'want' && t.groupId && !t.fromSavings && !t.fromGoal) m.installmentExpense += amount;
         m.categoryMap[t.category] = (m.categoryMap[t.category] || 0) + amount;
       }
     });
@@ -426,7 +429,7 @@ export default function App() {
       advanceOutstanding = receivable;
 
       // 可花額度：先用本月新增的，不夠再用之前留下來的（可以變成負數）
-      const poolOut = d.want + d.poolToSavings + d.goalFromPool;
+      const poolOut = d.pool + d.poolToSavings + d.goalFromPool;
       const fromMonthly = Math.min(poolOut, Math.max(0, monthlyRemaining));
       monthlyRemaining -= fromMonthly;
       cumRemaining -= poolOut - fromMonthly;
@@ -496,7 +499,7 @@ export default function App() {
       .map(name => ({ name, value: current.categoryMap[name] }))
       .sort((a, b) => b.value - a.value);
     return { current, pieData, getMonthStats };
-  }, [transactions, initialStats, selectedMonth, availableMonths, spendRatio]);
+  }, [transactions, initialStats, selectedMonth, availableMonths, spendRatio, poolCategories.join('|')]);
 
   const poolOf = (s: MonthStats) => s.monthlyRemaining + s.cumulative;
 
@@ -646,8 +649,8 @@ export default function App() {
   const renderDashboardView = () => {
     const s = stats.current;
     const pool = poolOf(s);
-    const poolBase = Math.max(pool + s.want, 0); // 花掉之前的額度
-    const usedPct = poolBase > 0 ? Math.min(100, (s.want / poolBase) * 100) : s.want > 0 ? 100 : 0;
+    const poolBase = Math.max(pool + s.pool, 0); // 花掉之前的額度
+    const usedPct = poolBase > 0 ? Math.min(100, (s.pool / poolBase) * 100) : s.pool > 0 ? 100 : 0;
     const projectedSpend = s.netIncome > 0 ? s.carryToNext : 0;
     const projectedSave = s.netIncome > 0 ? s.savingsAddon : 0;
     const needWantTotal = s.need + s.want;
@@ -669,7 +672,7 @@ export default function App() {
           </div>
           <div className="flex justify-between text-xs text-gray-500 tabular-nums">
             <span>本月新增 ${formatMoney(s.monthlyMax)}</span>
-            <span>已花 ${formatMoney(s.want)}</span>
+            <span>{poolCategories.join('、')}已花 ${formatMoney(s.pool)}</span>
           </div>
         </CardContainer>
 
@@ -728,7 +731,7 @@ export default function App() {
           </div>
           <div className="text-right space-y-1">
             <div className="flex items-center gap-2 justify-end"><span className={sub}>收入</span><span className="text-sm font-bold tabular-nums" style={{ color: THEME.success }}>+${formatMoney(s.income)}</span></div>
-            <div className="flex items-center gap-2 justify-end"><span className={sub}>需要</span><span className="text-sm font-bold tabular-nums" style={{ color: THEME.danger }}>-${formatMoney(s.expense)}</span></div>
+            <div className="flex items-center gap-2 justify-end"><span className={sub}>支出</span><span className="text-sm font-bold tabular-nums" style={{ color: THEME.danger }}>-${formatMoney(s.expense)}</span></div>
             {s.investIncome > 0 && <div className="flex items-center gap-2 justify-end"><span className={sub}>投資（存起來）</span><span className="text-sm font-bold tabular-nums text-black">${formatMoney(s.investIncome)}</span></div>}
           </div>
         </CardContainer>
@@ -864,7 +867,7 @@ export default function App() {
       const a = original.amount;
       if (original.type === 'expense') {
         if (original.fromSavings) savingsLimit += a;
-        else if (original.tag === 'want' && !original.fromGoal) poolLimit += a;
+        else if (isPoolCategory(original.category) && !original.fromGoal && original.tag !== 'advance') poolLimit += a;
         else if (original.tag === 'advance') savingsLimit += a;
       } else if (original.type === 'transfer') {
         const dir = original.transferDirection;
@@ -879,7 +882,7 @@ export default function App() {
     const isExpense = formData.type === 'expense';
     const isTransfer = formData.type === 'transfer';
     const isAdvance = isExpense && (formData.category === '代墊' || formData.tag === 'advance');
-    const isWantFromPool = isExpense && !isAdvance && formData.tag === 'want' && !formData.fromSavings && !formData.fromGoal;
+    const isWantFromPool = isExpense && !isAdvance && isPoolCategory(formData.category) && !formData.fromSavings && !formData.fromGoal;
     const isPoolOver = isWantFromPool && amount > poolLimit;
 
     const dir = formData.transferDirection;
@@ -940,7 +943,7 @@ export default function App() {
             {isExpense ? (
               <select value={formData.category} onChange={e => {
                 const c = e.target.value;
-                setFormData({ ...formData, category: c, tag: c === '代墊' ? 'advance' : formData.tag === 'advance' ? 'need' : formData.tag });
+                setFormData({ ...formData, category: c, tag: c === '代墊' ? 'advance' : isPoolCategory(c) ? 'want' : formData.tag === 'advance' ? 'need' : formData.tag });
               }}
                 className="text-base font-medium text-gray-600 bg-transparent outline-none text-right appearance-none pr-6"
                 style={{ backgroundImage: `url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='currentColor'%3e%3cpath stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M19 9l-7 7-7-7'%3e%3c/path%3e%3c/svg%3e")`, backgroundPosition: 'right center', backgroundRepeat: 'no-repeat', backgroundSize: '1em 1em' }}>
@@ -1362,6 +1365,22 @@ export default function App() {
                   <div className="flex gap-2">
                     <input type="text" placeholder="新增分類" value={newCategoryInput} onChange={e => setNewCategoryInput(e.target.value)} className="flex-1 min-w-0 bg-gray-100 rounded-xl px-4 py-2 text-base outline-none" />
                     <button onClick={() => { const c = newCategoryInput.trim(); if (!c || expenseCategories.includes(c)) return; setExpenseCategories([...expenseCategories, c]); setNewCategoryInput(''); }} disabled={!newCategoryInput.trim()} className="px-4 py-2 rounded-xl font-bold text-base text-white disabled:opacity-40" style={{ backgroundColor: THEME.accent }}>新增</button>
+                  </div>
+                </CardContainer>
+              </div>
+              <div>
+                <SectionHeader>用可花額度支付的分類</SectionHeader>
+                <CardContainer className="p-4">
+                  <div className="flex flex-wrap gap-2">
+                    {expenseCategories.filter(c => c !== '代墊').map(cat => {
+                      const on = poolCategories.includes(cat);
+                      return (
+                        <button key={cat} type="button"
+                          onClick={() => setInitialStats(prev => ({ ...prev, poolCategories: on ? poolCategories.filter(c => c !== cat) : [...poolCategories, cat] }))}
+                          className={`px-3 py-1.5 rounded-full text-sm font-bold border transition ${on ? 'text-white' : 'bg-white text-gray-500 border-gray-200'}`}
+                          style={on ? { backgroundColor: THEME.accent, borderColor: THEME.accent } : undefined}>{cat}</button>
+                      );
+                    })}
                   </div>
                 </CardContainer>
               </div>
