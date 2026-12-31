@@ -15,7 +15,7 @@ const KEY = {
 };
 const BACKUP_APP_ID = 'alice-budget';
 const APP_NAME = 'Alice 記帳';
-const APP_VERSION = 'v2.1';
+const APP_VERSION = 'v2.2';
 
 // --- Type Definitions ---
 type TxTag = 'need' | 'want' | 'advance' | 'income' | 'transfer';
@@ -203,7 +203,6 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [newGoalName, setNewGoalName] = useState('');
   const [reconcileActual, setReconcileActual] = useState('');
-  const [reconcileTarget, setReconcileTarget] = useState<'savings' | 'pool'>('savings');
 
   const spendRatio = Math.min(100, Math.max(0, initialStats.spendRatio ?? 50));
   const poolCategories = initialStats.poolCategories ?? ['周邊'];
@@ -439,7 +438,12 @@ export default function App() {
       const netIncome = income - d.expense - d.investIncome;
       let carryToNext = 0, savingsAddon = 0, deficitFromPool = 0, deficitFromSavings = 0;
 
-      if (netIncome < 0) {
+      // 還沒結束的月份（本月、未來月份）先不處理赤字：
+      // 例如月初還沒領薪水、但已經有分期付款，不應該先從可花額度扣掉
+      const isClosed = month < getLocalMonthString();
+      if (netIncome < 0 && !isClosed) {
+        // 等月份結束再結算
+      } else if (netIncome < 0) {
         let toCover = -netIncome;
         const poolAvailable = Math.max(0, cumRemaining) + Math.max(0, monthlyRemaining);
         if (toCover > 0 && poolAvailable > 0) {
@@ -968,9 +972,8 @@ export default function App() {
             <div className="p-4 flex flex-col gap-4">
               <div className="grid grid-cols-2 gap-3">
                 {transferButton('pool_to_savings', '可花 ➔ 存款')}
-                {transferButton('savings_to_pool', '存款 ➔ 可花')}
                 {transferButton('to_goal', '存入夢想帳戶')}
-                {transferButton('goal_to_savings', '夢想帳戶 ➔ 存款')}
+                {transferButton('goal_to_savings', '夢想帳戶 ➔ 存款', true)}
               </div>
               {(dir === 'pool_to_savings') && sourceRow(true, () => {}, '可花額度', poolLimit)}
               {dir === 'savings_to_pool' && sourceRow(true, () => {}, '現金存款', savingsLimit)}
@@ -1301,7 +1304,7 @@ export default function App() {
       if (!hasActual || diff === 0) return;
       const id = transactions.length > 0 ? Math.max(...transactions.map(t => t.id)) + 1 : 1;
       setTransactions([{ id, date: getLocalDayString(), category: '餘額校正', amount: diff, type: 'adjust', tag: 'transfer',
-        note: `實際 ${formatMoney(actual)}，APP ${formatMoney(appTotal)}`, adjustTarget: reconcileTarget }, ...transactions]);
+        note: `實際 ${formatMoney(actual)}，APP ${formatMoney(appTotal)}`, adjustTarget: 'savings' }, ...transactions]);
       setReconcileActual('');
     };
 
@@ -1323,12 +1326,7 @@ export default function App() {
             </div>
             {diff !== 0 && (
               <>
-                <p className="text-xs text-gray-400 mb-2">調整項目</p>
-                <div className="grid grid-cols-2 gap-2 mb-3">
-                  {([['savings', '現金存款'], ['pool', '可花額度']] as const).map(([key, label]) => (
-                    <button key={key} onClick={() => setReconcileTarget(key)} className={`py-2 rounded-xl text-xs font-bold border transition ${reconcileTarget === key ? 'bg-black text-white border-black' : 'bg-white text-gray-500 border-gray-200'}`}>{label}</button>
-                  ))}
-                </div>
+                <p className="text-xs text-gray-400 mb-3">差額會調整到現金存款（可花額度只由上個月結餘決定）</p>
                 <button onClick={handleReconcile} className="w-full bg-black text-white py-3 rounded-xl font-bold text-sm">建立校正紀錄</button>
               </>
             )}
