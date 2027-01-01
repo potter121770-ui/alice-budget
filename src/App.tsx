@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { Plus, PieChart, TrendingUp, DollarSign, List, Settings, AlertCircle, CreditCard, Calculator, Trash2, ChevronLeft, Save, CheckCircle, Delete, X, Eye, EyeOff, PiggyBank, RefreshCcw, Lock, Download, AlertTriangle, Heart, Tag, ShoppingBag, Search, Sparkles } from 'lucide-react';
+import { Plus, PieChart, TrendingUp, DollarSign, List, Settings, AlertCircle, CreditCard, Calculator, Trash2, ChevronLeft, Save, CheckCircle, Delete, X, Eye, EyeOff, PiggyBank, RefreshCcw, Lock, Download, AlertTriangle, Heart, Tag, ShoppingBag, Search, ChevronRight, Sparkles } from 'lucide-react';
 import {
   ResponsiveContainer, PieChart as RePieChart, Pie, Cell, Tooltip as RechartsTooltip
 } from 'recharts';
@@ -15,7 +15,7 @@ const KEY = {
 };
 const BACKUP_APP_ID = 'alice-budget';
 const APP_NAME = 'Alice 記帳';
-const APP_VERSION = 'v2.2';
+const APP_VERSION = 'v2.3';
 
 // --- Type Definitions ---
 type TxTag = 'need' | 'want' | 'advance' | 'income' | 'transfer';
@@ -121,8 +121,8 @@ const formatMoney = (amount: number) => amount.toLocaleString(undefined, { maxim
 const tagLabel = (tag: TxTag) => tag === 'need' ? '需要' : tag === 'want' ? '想要' : tag === 'advance' ? '代墊' : '';
 
 // --- UI Components（放在元件外面，避免重繪時輸入框失去焦點）---
-const CardContainer = ({ children, className = '' }: { children: React.ReactNode, className?: string }) => (
-  <div className={`bg-white rounded-2xl overflow-hidden ${className}`}>{children}</div>
+const CardContainer = ({ children, className = '', onClick }: { children: React.ReactNode, className?: string, onClick?: () => void }) => (
+  <div onClick={onClick} className={`bg-white rounded-2xl overflow-hidden ${className}`}>{children}</div>
 );
 const SectionHeader = ({ children }: { children: React.ReactNode }) => (
   <p className="text-sm text-gray-500 px-4 mb-1.5">{children}</p>
@@ -162,6 +162,8 @@ export default function App() {
   const [hideFuture, setHideFuture] = useState(true);
   const [filterCategory, setFilterCategory] = useState<string | null>(null);
   const [filterTag, setFilterTag] = useState<'need' | 'want' | 'advance' | null>(null);
+  // 從總覽點「收入／支出／分期付款」進到明細：只顯示那個月、那一類的紀錄
+  const [filterKind, setFilterKind] = useState<{ kind: 'income' | 'expense' | 'installment'; month: string } | null>(null);
 
   useEffect(() => {
     let meta = document.querySelector('meta[name="viewport"]');
@@ -734,14 +736,14 @@ export default function App() {
             <p className={`text-2xl font-bold tracking-tight ${s.netIncome >= 0 ? 'text-gray-900' : 'text-red-500'}`}>{s.netIncome >= 0 ? '+' : ''}{formatMoney(s.netIncome)}</p>
           </div>
           <div className="text-right space-y-1">
-            <div className="flex items-center gap-2 justify-end"><span className={sub}>收入</span><span className="text-sm font-bold tabular-nums" style={{ color: THEME.success }}>+${formatMoney(s.income)}</span></div>
-            <div className="flex items-center gap-2 justify-end"><span className={sub}>支出</span><span className="text-sm font-bold tabular-nums" style={{ color: THEME.danger }}>-${formatMoney(s.expense)}</span></div>
+            <button type="button" onClick={() => openKind('income')} className="flex items-center gap-2 justify-end w-full active:opacity-60"><span className={sub}>收入</span><span className="text-sm font-bold tabular-nums" style={{ color: THEME.success }}>+${formatMoney(s.income)}</span><ChevronRight className="w-3.5 h-3.5 text-gray-300" /></button>
+            <button type="button" onClick={() => openKind('expense')} className="flex items-center gap-2 justify-end w-full active:opacity-60"><span className={sub}>支出</span><span className="text-sm font-bold tabular-nums" style={{ color: THEME.danger }}>-${formatMoney(s.expense)}</span><ChevronRight className="w-3.5 h-3.5 text-gray-300" /></button>
             {s.investIncome > 0 && <div className="flex items-center gap-2 justify-end"><span className={sub}>投資（存起來）</span><span className="text-sm font-bold tabular-nums text-black">${formatMoney(s.investIncome)}</span></div>}
           </div>
         </CardContainer>
 
         {s.installmentExpense > 0 && (
-          <CardContainer className="px-5 py-3.5">
+          <CardContainer className="px-5 py-3.5 cursor-pointer active:opacity-70" onClick={() => openKind('installment')}>
             <div className="flex items-center justify-between mb-3">
               <h3 className={title}>分期付款</h3>
               <span className="text-xs font-medium text-gray-400 bg-gray-50 px-2 py-0.5 rounded-md">佔月收入 {installmentRatio.toFixed(1)}%</span>
@@ -763,16 +765,16 @@ export default function App() {
             <div className="h-full" style={{ width: `${needWantTotal > 0 ? (s.want / needWantTotal) * 100 : 0}%`, backgroundColor: THEME.accent }}></div>
           </div>
           <div className="flex justify-between items-end gap-2">
-            <button type="button" className="flex flex-col gap-0.5 flex-1 text-left active:opacity-70" onClick={() => { setFilterTag('need'); setActiveTab('history'); }}>
+            <button type="button" className="flex flex-col gap-0.5 flex-1 text-left active:opacity-70" onClick={() => { setFilterKind(null); setFilterTag('need'); setActiveTab('history'); }}>
               <div className="flex items-center gap-1.5"><div className="w-1.5 h-1.5 rounded-full bg-black"></div><span className={sub}>需要</span></div>
               <span className="text-2xl font-bold tracking-tight text-gray-900">${formatMoney(s.need)}</span>
             </button>
-            <button type="button" className="flex flex-col gap-0.5 items-end flex-1 text-right active:opacity-70" onClick={() => { setFilterTag('want'); setActiveTab('history'); }}>
+            <button type="button" className="flex flex-col gap-0.5 items-end flex-1 text-right active:opacity-70" onClick={() => { setFilterKind(null); setFilterTag('want'); setActiveTab('history'); }}>
               <div className="flex items-center gap-1.5"><span className={sub}>想要</span><div className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: THEME.accent }}></div></div>
               <span className="text-2xl font-bold tracking-tight text-gray-800">${formatMoney(s.want)}</span>
             </button>
           </div>
-          <button type="button" onClick={() => { setFilterTag('advance'); setActiveTab('history'); }} className="mt-4 pt-3 border-t border-gray-100 w-full flex justify-between items-center active:opacity-70">
+          <button type="button" onClick={() => { setFilterKind(null); setFilterTag('advance'); setActiveTab('history'); }} className="mt-4 pt-3 border-t border-gray-100 w-full flex justify-between items-center active:opacity-70">
             <div className="flex items-center gap-1.5"><Tag className="w-3.5 h-3.5" style={{ color: THEME.advance }} /><span className="text-xs font-bold text-gray-600">代墊未收回</span></div>
             <div className="flex items-baseline gap-2">
               {s.advance > 0 && <span className="text-xs text-gray-400">本月代墊 ${formatMoney(s.advance)}</span>}
@@ -813,7 +815,7 @@ export default function App() {
               <div className="h-64 -mx-4 mb-4">
                 <ResponsiveContainer width="100%" height="100%">
                   <RePieChart>
-                    <Pie onClick={(data: any) => { setFilterCategory(data.name); setActiveTab('history'); }} data={stats.pieData} cx="50%" cy="50%" innerRadius={65} outerRadius={85} paddingAngle={4} dataKey="value" stroke="none" cursor="pointer">
+                    <Pie onClick={(data: any) => { setFilterKind(null); setFilterCategory(data.name); setActiveTab('history'); }} data={stats.pieData} cx="50%" cy="50%" innerRadius={65} outerRadius={85} paddingAngle={4} dataKey="value" stroke="none" cursor="pointer">
                       {stats.pieData.map((_entry, i) => <Cell key={`cell-${i}`} fill={COLORS[i % COLORS.length]} />)}
                     </Pie>
                     <RechartsTooltip contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }} />
@@ -822,7 +824,7 @@ export default function App() {
               </div>
               <div className="space-y-3">
                 {(() => { const total = stats.pieData.reduce((a, e) => a + e.value, 0); return stats.pieData.map((entry, i) => (
-                  <div key={entry.name} onClick={() => { setFilterCategory(entry.name); setActiveTab('history'); }} className="flex items-center justify-between py-1 cursor-pointer active:bg-gray-50 rounded-lg px-1">
+                  <div key={entry.name} onClick={() => { setFilterKind(null); setFilterCategory(entry.name); setActiveTab('history'); }} className="flex items-center justify-between py-1 cursor-pointer active:bg-gray-50 rounded-lg px-1">
                     <div className="flex items-center gap-3"><div className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: COLORS[i % COLORS.length] }}></div><span className="text-xs font-semibold text-gray-600">{entry.name}</span></div>
                     <div className="flex items-center gap-2"><span className="text-sm font-bold text-gray-900 tabular-nums">${formatMoney(entry.value)}</span><span className="text-xs text-gray-400 w-8 text-right tabular-nums">{total > 0 ? ((entry.value / total) * 100).toFixed(0) : 0}%</span></div>
                   </div>
@@ -1087,13 +1089,27 @@ export default function App() {
     }
   };
 
+  // 和月結算的分類方式一致：總覽的收入／支出／分期數字 = 明細篩選出來的合計
+  const matchesKind = (t: Transaction, kind: 'income' | 'expense' | 'installment') => {
+    if (kind === 'income') return t.type === 'income' && !t.isInvestFunding && !t.isReimbursement;
+    if (t.type !== 'expense' || t.tag === 'advance' || t.fromGoal) return false;
+    if (kind === 'installment') return !!t.groupId;
+    return !t.fromSavings && !isPoolCategory(t.category);
+  };
+  const openKind = (kind: 'income' | 'expense' | 'installment') => {
+    setFilterKind({ kind, month: selectedMonth });
+    setFilterCategory(null); setFilterTag(null); setSearchQuery('');
+    setActiveTab('history');
+  };
+
   const renderHistoryView = () => {
     const sorted = [...transactions].sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
     const today = getLocalDayString();
     const keywords = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const isSearching = keywords.length > 0;
     const filtered = sorted.filter(t => {
-      if (!isSearching && hideFuture && t.date > today) return false;
+      if (filterKind) { if (!t.date.startsWith(filterKind.month) || !matchesKind(t, filterKind.kind)) return false; }
+      else if (!isSearching && hideFuture && t.date > today) return false;
       if (filterCategory && t.category !== filterCategory) return false;
       if (filterTag && t.tag !== filterTag) return false;
       if (isSearching) {
@@ -1110,6 +1126,21 @@ export default function App() {
       return g;
     }, {});
 
+
+    // 同一個月再依日期分組，每天一張卡片
+    const WEEKDAY = ['日', '一', '二', '三', '四', '五', '六'];
+    const dayLabel = (d: string) => {
+      const [y, m, dd] = d.split('-').map(Number);
+      return `${m}月${dd}日（${WEEKDAY[new Date(y, m - 1, dd).getDay()]}）${d === today ? '・今天' : ''}`;
+    };
+    const groupByDay = (items: Transaction[]) => {
+      const g: { [k: string]: Transaction[] } = {}; const order: string[] = [];
+      items.forEach(t => { if (!g[t.date]) { g[t.date] = []; order.push(t.date); } g[t.date].push(t); });
+      return order.map(d => [d, g[d]] as [string, Transaction[]]);
+    };
+    const daySpend = (items: Transaction[]) => items.filter(t => t.type === 'expense' && t.tag !== 'advance').reduce((sum, t) => sum + Number(t.amount), 0);
+    const KIND_LABEL = { income: '收入', expense: '支出', installment: '分期付款' };
+    const kindTotal = filterKind ? filtered.reduce((sum, t) => sum + Number(t.amount), 0) : 0;
     const onTouchStart = (e: React.TouchEvent) => { touchStartX.current = e.targetTouches[0].clientX; };
     const onTouchMove = (e: React.TouchEvent, id: number) => {
       if (touchStartX.current === null) return;
@@ -1125,7 +1156,7 @@ export default function App() {
         <div className="flex justify-between items-center px-1">
           <div>
             <h2 className="text-3xl font-bold text-black tracking-tight">紀錄</h2>
-            <p className="text-xs font-semibold text-gray-400 mt-1">{filtered.length} 筆 {!isSearching && hideFuture && '(隱藏未來)'}</p>
+            <p className="text-xs font-semibold text-gray-400 mt-1">{filtered.length} 筆 {!isSearching && !filterKind && hideFuture && '(隱藏未來)'}</p>
           </div>
           <div className="flex gap-1.5">
             {chip('want', '想要', <Heart className="w-3.5 h-3.5" />)}
@@ -1146,8 +1177,14 @@ export default function App() {
           {isSearching && <p className="text-sm text-gray-500 px-1 mt-2 tabular-nums">找到 {filtered.length} 筆{searchExpense > 0 && `・支出合計 $${formatMoney(searchExpense)}`}</p>}
         </div>
 
-        {(filterCategory || filterTag) && (
+        {(filterCategory || filterTag || filterKind) && (
           <div className="flex flex-wrap gap-2">
+            {filterKind && (
+              <div className="bg-black/5 rounded-xl p-2 pl-3 flex items-center gap-2 border border-black/5">
+                <span className="text-xs font-bold text-gray-500">{filterKind.month}</span><span className="text-sm font-bold text-black">{KIND_LABEL[filterKind.kind]} ${formatMoney(kindTotal)}</span>
+                <button onClick={() => setFilterKind(null)} className="w-5 h-5 rounded-full bg-white text-gray-400 flex items-center justify-center"><X className="w-3 h-3" /></button>
+              </div>
+            )}
             {filterCategory && (
               <div className="bg-black/5 rounded-xl p-2 pl-3 flex items-center gap-2 border border-black/5">
                 <span className="text-xs font-bold text-gray-500">分類:</span><span className="text-sm font-bold text-black">{filterCategory}</span>
@@ -1165,9 +1202,17 @@ export default function App() {
 
         {Object.entries(grouped).map(([groupName, items]) => (
           <div key={groupName}>
-            <h4 className="text-xs font-bold text-gray-400 mb-2 ml-1">{groupName}</h4>
+            <h4 className="text-base font-bold text-black mb-3 ml-1">{groupName}</h4>
+            {groupByDay(items as Transaction[]).map(([day, dayItems]) => {
+              const spend = daySpend(dayItems);
+              return (
+            <div key={day} className="mb-4">
+            <div className="flex justify-between items-baseline px-1 mb-1.5">
+              <span className="text-sm font-bold text-gray-600">{dayLabel(day)}</span>
+              {spend > 0 && <span className="text-xs font-bold text-gray-400 tabular-nums">支出 ${formatMoney(spend)}</span>}
+            </div>
             <div className="bg-white rounded-2xl overflow-hidden border border-gray-100 divide-y divide-gray-50">
-              {(items as Transaction[]).map(t => {
+              {dayItems.map(t => {
                 const isTransfer = t.type === 'transfer';
                 const isAdjust = t.type === 'adjust';
                 const badge = 'bg-gray-100 text-gray-800 text-xs font-bold px-1.5 py-0.5 rounded-md';
@@ -1191,7 +1236,7 @@ export default function App() {
                             {isAdjust && <span className={badge}>{t.adjustTarget === 'pool' ? '可花額度' : '現金存款'}</span>}
                             {isTransfer && <span className={badge}>{transferLabel(t)}</span>}
                           </div>
-                          <p className="text-xs text-gray-400 truncate mt-0.5">{t.date} • {t.note || '無備註'}</p>
+                          <p className="text-xs text-gray-400 truncate mt-0.5">{t.note || '無備註'}</p>
                         </div>
                       </div>
                       <div className="text-right flex-shrink-0">
@@ -1205,6 +1250,9 @@ export default function App() {
                 );
               })}
             </div>
+            </div>
+              );
+            })}
           </div>
         ))}
         {transactions.length === 0 && <div className="text-center py-20 text-gray-400"><p>無紀錄</p></div>}
@@ -1597,7 +1645,7 @@ export default function App() {
           </div>
           <div className="flex-none bg-white border-t border-gray-200 pt-2 px-2 flex justify-around items-center z-30" style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 5px)' }}>
             {tabButton('dashboard', '總覽', <PieChart className="w-6 h-6 mb-0.5" strokeWidth={2.5} />)}
-            {tabButton('history', '明細', <List className="w-6 h-6 mb-0.5" strokeWidth={2.5} />, () => { setActiveTab('history'); setFilterCategory(null); setFilterTag(null); setSearchQuery(''); })}
+            {tabButton('history', '明細', <List className="w-6 h-6 mb-0.5" strokeWidth={2.5} />, () => { setActiveTab('history'); setFilterCategory(null); setFilterTag(null); setFilterKind(null); setSearchQuery(''); })}
             <div className="relative -top-6"><button onClick={handleFabClick} aria-label="新增紀錄" className={`w-14 h-14 rounded-full flex items-center justify-center text-white shadow-xl transition-transform ${activeTab === 'form' && !editingId ? 'bg-gray-900 rotate-45' : 'bg-black'}`}><Plus className="w-7 h-7" strokeWidth={3} /></button></div>
             {tabButton('investment', '投資', <TrendingUp className="w-6 h-6 mb-0.5" strokeWidth={2.5} />)}
             {tabButton('settings', '設定', <Settings className="w-6 h-6 mb-0.5" strokeWidth={2.5} />, () => { setActiveTab('settings'); setSettingsPage(null); })}
